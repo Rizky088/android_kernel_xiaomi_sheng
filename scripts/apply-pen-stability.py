@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from android_lts_contract import android_lts_matches
 
 project = Path(os.environ['PROJECT_ROOT']).resolve()
 root = Path(os.environ['BUILD_ROOT']).resolve()
@@ -14,7 +15,8 @@ patch = project / receipt['patch']
 sha = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
 assert sha(patch) == receipt['patch_sha256'], 'Pen patch hash mismatch'
 for name, expected in receipt['unchanged_files'].items():
-    assert sha(root / name) == expected, 'Protected r87 source differs: ' + name
+    got = sha(root / name)
+    assert got == expected or android_lts_matches(name, got), 'Protected r87 source differs: ' + name
 states = set()
 for name, entry in receipt['files'].items():
     path = root / name
@@ -34,5 +36,6 @@ elif states == {'before'}:
 for name, entry in receipt['files'].items():
     assert sha(root / name) == entry['after'], name
 for name, expected in receipt['unchanged_files'].items():
-    assert sha(root / name) == expected, 'Protected r87 source changed: ' + name
+    got = sha(root / name)
+    assert got == expected or android_lts_matches(name, got), 'Protected r87 source changed: ' + name
 print('Verified pen stability patch; panic, reboot, traps and 32 ms filter sources unchanged', flush=True)

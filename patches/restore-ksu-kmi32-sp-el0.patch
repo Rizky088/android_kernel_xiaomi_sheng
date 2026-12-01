@@ -1,0 +1,741 @@
+diff --git a/k618/ws/common/arch/arm64/Kconfig b/k618/ws/common/arch/arm64/Kconfig
+index 904271de6..fc1caefe4 100644
+--- a/k618/ws/common/arch/arm64/Kconfig
++++ b/k618/ws/common/arch/arm64/Kconfig
+@@ -2409,7 +2409,7 @@ config RANDOMIZE_MODULE_REGION_FULL
+ 	  exhaustion, modules might be able to fall back to a larger 2GB area.
+ 
+ config CC_HAVE_STACKPROTECTOR_SYSREG
+-	def_bool $(cc-option,-mstack-protector-guard=sysreg -mstack-protector-guard-reg=tpidrro_el0 -mstack-protector-guard-offset=0)
++	def_bool $(cc-option,-mstack-protector-guard=sysreg -mstack-protector-guard-reg=sp_el0 -mstack-protector-guard-offset=0)
+ 
+ config STACKPROTECTOR_PER_TASK
+ 	def_bool y
+diff --git a/k618/ws/common/arch/arm64/Makefile b/k618/ws/common/arch/arm64/Makefile
+index e6a49fa37..6b533357d 100644
+--- a/k618/ws/common/arch/arm64/Makefile
++++ b/k618/ws/common/arch/arm64/Makefile
+@@ -69,7 +69,7 @@ ifeq ($(CONFIG_STACKPROTECTOR_PER_TASK),y)
+ prepare: stack_protector_prepare
+ stack_protector_prepare: prepare0
+ 	$(eval KBUILD_CFLAGS += -mstack-protector-guard=sysreg		  \
+-				-mstack-protector-guard-reg=tpidrro_el0	  \
++				-mstack-protector-guard-reg=sp_el0	  \
+ 				-mstack-protector-guard-offset=$(shell	  \
+ 			awk '{if ($$2 == "TSK_STACK_CANARY") print $$3;}' \
+ 				$(objtree)/include/generated/asm-offsets.h))
+diff --git a/k618/ws/common/arch/arm64/include/asm/assembler.h b/k618/ws/common/arch/arm64/include/asm/assembler.h
+index 5b8e3c67a..6c38e6a76 100644
+--- a/k618/ws/common/arch/arm64/include/asm/assembler.h
++++ b/k618/ws/common/arch/arm64/include/asm/assembler.h
+@@ -591,7 +591,7 @@ alternative_else_nop_endif
+  * Return the current task_struct.
+  */
+ 	.macro	get_current_task, rd
+-	mrs	\rd, tpidrro_el0
++	mrs	\rd, sp_el0
+ 	.endm
+ 
+ /*
+diff --git a/k618/ws/common/arch/arm64/include/asm/current.h b/k618/ws/common/arch/arm64/include/asm/current.h
+index fa0edd435..54ceae087 100644
+--- a/k618/ws/common/arch/arm64/include/asm/current.h
++++ b/k618/ws/common/arch/arm64/include/asm/current.h
+@@ -14,11 +14,11 @@ struct task_struct;
+  */
+ static __always_inline struct task_struct *get_current(void)
+ {
+-	unsigned long tpidrro_el0;
++	unsigned long sp_el0;
+ 
+-	asm ("mrs %0, tpidrro_el0" : "=r" (tpidrro_el0));
++	asm ("mrs %0, sp_el0" : "=r" (sp_el0));
+ 
+-	return (struct task_struct *)tpidrro_el0;
++	return (struct task_struct *)sp_el0;
+ }
+ 
+ #define current get_current()
+diff --git a/k618/ws/common/arch/arm64/include/asm/percpu.h b/k618/ws/common/arch/arm64/include/asm/percpu.h
+index 31fc42212..b5b8b89af 100644
+--- a/k618/ws/common/arch/arm64/include/asm/percpu.h
++++ b/k618/ws/common/arch/arm64/include/asm/percpu.h
+@@ -13,6 +13,14 @@
+ #include <asm/stack_pointer.h>
+ #include <asm/sysreg.h>
+ 
++static inline void set_my_cpu_offset(unsigned long off)
++{
++	asm volatile(ALTERNATIVE("msr tpidr_el1, %0",
++				 "msr tpidr_el2, %0",
++				 ARM64_HAS_VIRT_HOST_EXTN)
++			:: "r" (off) : "memory");
++}
++
+ static inline unsigned long __hyp_my_cpu_offset(void)
+ {
+ 	/*
+diff --git a/k618/ws/common/arch/arm64/include/asm/thread_info.h b/k618/ws/common/arch/arm64/include/asm/thread_info.h
+index 002852233..f241b8601 100644
+--- a/k618/ws/common/arch/arm64/include/asm/thread_info.h
++++ b/k618/ws/common/arch/arm64/include/asm/thread_info.h
+@@ -17,7 +17,6 @@ struct task_struct;
+ #include <asm/memory.h>
+ #include <asm/stack_pointer.h>
+ #include <asm/types.h>
+-#include <linux/android_kabi.h>
+ 
+ /*
+  * low level task data that entry.S needs immediate access to.
+@@ -44,9 +43,6 @@ struct thread_info {
+ 	void			*scs_sp;
+ #endif
+ 	u32			cpu;
+-
+-	ANDROID_KABI_RESERVE(1);
+-	ANDROID_KABI_RESERVE(2);
+ };
+ 
+ #define thread_saved_pc(tsk)	\
+diff --git a/k618/ws/common/arch/arm64/kernel/entry-common.c b/k618/ws/common/arch/arm64/kernel/entry-common.c
+index cf9545af0..10010ffc6 100644
+--- a/k618/ws/common/arch/arm64/kernel/entry-common.c
++++ b/k618/ws/common/arch/arm64/kernel/entry-common.c
+@@ -317,45 +317,10 @@ static void debug_exception_exit(struct pt_regs *regs)
+ }
+ NOKPROBE_SYMBOL(debug_exception_exit);
+ 
+-static void noinstr el1t_64_check_overflow_stack(struct pt_regs *regs)
+-{
+-	unsigned long sp = kernel_stack_pointer(regs) - sizeof(*regs);
+-	unsigned long ovf_stack = (unsigned long)this_cpu_ptr(overflow_stack);
+-
+-	/*
+-	 * We're in big trouble if we've overflowed the overflow stack
+-	 * so perform a best-effort check before we proceed. If our SP
+-	 * is outside of the overflow stack for this CPU then presumably
+-	 * we're already corrupting memory, so park ourselves here in an
+-	 * attempt to contain the damage.
+-	 */
+-	if (sp < ovf_stack || sp > ovf_stack + OVERFLOW_STACK_SIZE)
+-		cpu_park_loop();
+-}
+-
+-asmlinkage void noinstr el1t_64_sync_handler(struct pt_regs *regs)
+-{
+-	el1t_64_check_overflow_stack(regs);
+-	el1h_64_sync_handler(regs);
+-}
+-
+-asmlinkage void noinstr el1t_64_irq_handler(struct pt_regs *regs)
+-{
+-	el1t_64_check_overflow_stack(regs);
+-	el1h_64_irq_handler(regs);
+-}
+-
+-asmlinkage void noinstr el1t_64_fiq_handler(struct pt_regs *regs)
+-{
+-	el1t_64_check_overflow_stack(regs);
+-	el1h_64_fiq_handler(regs);
+-}
+-
+-asmlinkage void noinstr el1t_64_error_handler(struct pt_regs *regs)
+-{
+-	el1t_64_check_overflow_stack(regs);
+-	el1h_64_error_handler(regs);
+-}
++UNHANDLED(el1t, 64, sync)
++UNHANDLED(el1t, 64, irq)
++UNHANDLED(el1t, 64, fiq)
++UNHANDLED(el1t, 64, error)
+ 
+ static void noinstr el1_abort(struct pt_regs *regs, unsigned long esr)
+ {
+diff --git a/k618/ws/common/arch/arm64/kernel/entry.S b/k618/ws/common/arch/arm64/kernel/entry.S
+index dd26719f8..f8018b5c1 100644
+--- a/k618/ws/common/arch/arm64/kernel/entry.S
++++ b/k618/ws/common/arch/arm64/kernel/entry.S
+@@ -36,7 +36,10 @@
+ 	.endr
+ 	.endm
+ 
+-	.macro kernel_ventry_el0, ht:req, regsize:req, label:req
++	.macro kernel_ventry, el:req, ht:req, regsize:req, label:req
++	.align 7
++.Lventry_start\@:
++	.if	\el == 0
+ 	/*
+ 	 * This must be the first instruction of the EL0 vector entries. It is
+ 	 * skipped by the trampoline vectors, to trigger the cleanup.
+@@ -44,17 +47,14 @@
+ 	b	.Lskip_tramp_vectors_cleanup\@
+ 	.if	\regsize == 64
+ 	mrs	x30, tpidrro_el0
++	msr	tpidrro_el0, xzr
+ 	.else
+ 	mov	x30, xzr
+ 	.endif
+ .Lskip_tramp_vectors_cleanup\@:
+-	sub	sp, sp, #PT_REGS_SIZE
+-	b	el0\ht\()_\regsize\()_\label
+-	.endm
++	.endif
+ 
+-	.macro kernel_ventry_el1h, regsize:req, label:req
+ 	sub	sp, sp, #PT_REGS_SIZE
+-
+ 	/*
+ 	 * Test whether the SP has overflowed, without corrupting a GPR.
+ 	 * Task and IRQ stacks are aligned so that SP & (1 << THREAD_SHIFT)
+@@ -62,34 +62,41 @@
+ 	 */
+ 	add	sp, sp, x0			// sp' = sp + x0
+ 	sub	x0, sp, x0			// x0' = sp' - x0 = (sp + x0) - x0 = sp
+-	tbnz	x0, #THREAD_SHIFT, __bad_stack
++	tbnz	x0, #THREAD_SHIFT, 0f
+ 	sub	x0, sp, x0			// x0'' = sp' - x0' = (sp + x0) - sp = x0
+ 	sub	sp, sp, x0			// sp'' = sp' - x0 = (sp + x0) - x0 = sp
+-	b	el1h_\regsize\()_\label
+-	.endm
++	b	el\el\ht\()_\regsize\()_\label
+ 
+-	.macro kernel_ventry_el1t, regsize:req, label:req
+-	msr	spsel, #0			// Stay on the overflow stack
+-	sub	sp, sp, #PT_REGS_SIZE
+-	b	el1t_\regsize\()_\label
+-	.endm
++0:
++	/*
++	 * Either we've just detected an overflow, or we've taken an exception
++	 * while on the overflow stack. Either way, we won't return to
++	 * userspace, and can clobber EL0 registers to free up GPRs.
++	 */
+ 
+-	.macro kernel_ventry_el1, ht:req, regsize:req, label:req
+-	.ifc	\ht, h
+-	kernel_ventry_el1h	\regsize, \label
+-	.else
+-	kernel_ventry_el1t	\regsize, \label
+-	.endif
+-	.endm
++	/* Stash the original SP (minus PT_REGS_SIZE) in tpidr_el0. */
++	msr	tpidr_el0, x0
+ 
+-	.macro kernel_ventry, el:req, ht:req, regsize:req, label:req
+-	.align 7
+-.Lventry_start\@:
+-	.if	\el == 0
+-	kernel_ventry_el0	\ht, \regsize, \label
+-	.else
+-	kernel_ventry_el1	\ht, \regsize, \label
+-	.endif
++	/* Recover the original x0 value and stash it in tpidrro_el0 */
++	sub	x0, sp, x0
++	msr	tpidrro_el0, x0
++
++	/* Switch to the overflow stack */
++	adr_this_cpu sp, overflow_stack + OVERFLOW_STACK_SIZE, x0
++
++	/*
++	 * Check whether we were already on the overflow stack. This may happen
++	 * after panic() re-enables interrupts.
++	 */
++	mrs	x0, tpidr_el0			// sp of interrupted context
++	sub	x0, sp, x0			// delta with top of overflow stack
++	tst	x0, #~(OVERFLOW_STACK_SIZE - 1)	// within range?
++	b.ne	__bad_stack			// no? -> bad stack pointer
++
++	/* We were already on the overflow stack. Restore sp/x0 and carry on. */
++	sub	sp, sp, x0
++	mrs	x0, tpidrro_el0
++	b	el\el\ht\()_\regsize\()_\label
+ .org .Lventry_start\@ + 128	// Did we overflow the ventry slot?
+ 	.endm
+ 
+@@ -214,9 +221,7 @@ alternative_cb_end
+ 	clear_gp_regs
+ 	mrs	x21, sp_el0
+ 	ldr_this_cpu	tsk, __entry_task, x20
+-	msr	tpidrro_el0, tsk
+-	adr_this_cpu	x19, overflow_stack + OVERFLOW_STACK_SIZE, x20
+-	msr	sp_el0, x19
++	msr	sp_el0, tsk
+ 
+ 	/*
+ 	 * Ensure MDSCR_EL1.SS is clear, since we can unmask debug exceptions
+@@ -359,12 +364,9 @@ alternative_else_nop_endif
+ 	.if	\el == 0
+ 	ldr	x23, [sp, #S_SP]		// load return stack pointer
+ 	msr	sp_el0, x23
+-	msr	tpidrro_el0, xzr
+ 	tst	x22, #PSR_MODE32_BIT		// native task?
+ 	b.eq	3f
+ 
+-	ldr	x0, [tsk, #THREAD_TP_VALUE]
+-	msr	tpidrro_el0, x0
+ #ifdef CONFIG_ARM64_ERRATUM_845719
+ alternative_if ARM64_WORKAROUND_845719
+ #ifdef CONFIG_PID_IN_CONTEXTIDR
+@@ -538,24 +540,22 @@ SYM_CODE_END(vectors)
+ 
+ SYM_CODE_START_LOCAL(__bad_stack)
+ 	/*
+-	 * We detected an overflow in kernel_ventry.
+-	 * Restore SP and X0.
++	 * We detected an overflow in kernel_ventry, which switched to the
++	 * overflow stack. Stash the exception regs, and head to our overflow
++	 * handler.
+ 	 */
+-	sub	x0, sp, x0
+-	sub	sp, sp, x0
+-	add	sp, sp, #PT_REGS_SIZE
+ 
+-	/* Switch to the overflow stack */
+-	msr	spsel, #0
++	/* Restore the original x0 value */
++	mrs	x0, tpidrro_el0
+ 
+-	/* Stash the exception regs */
++	/*
++	 * Store the original GPRs to the new stack. The orginal SP (minus
++	 * PT_REGS_SIZE) was stashed in tpidr_el0 by kernel_ventry.
++	 */
+ 	sub	sp, sp, #PT_REGS_SIZE
+ 	kernel_entry 1
+-
+-	/* Fix-up the saved SP */
+-	msr	spsel, #1
+-	mov	x0, sp
+-	msr	spsel, #0
++	mrs	x0, tpidr_el0
++	add	x0, x0, #PT_REGS_SIZE
+ 	str	x0, [sp, #S_SP]
+ 
+ 	/* Stash the regs for handle_bad_stack */
+@@ -841,7 +841,7 @@ SYM_FUNC_START(cpu_switch_to)
+ 	ldp	x29, x9, [x8], #16
+ 	ldr	lr, [x8]
+ 	mov	sp, x9
+-	msr	tpidrro_el0, x1
++	msr	sp_el0, x1
+ 	ptrauth_keys_install_kernel x1, x8, x9, x10
+ 	scs_save x0
+ 	scs_load_current
+@@ -1029,11 +1029,11 @@ SYM_CODE_START(__sdei_asm_handler)
+ 
+ 	/*
+ 	 * We may have interrupted userspace, or a guest, or exit-from or
+-	 * return-to either of these. We can't trust tpidrro_el0, restore it.
++	 * return-to either of these. We can't trust sp_el0, restore it.
+ 	 */
+-	mrs	x28, tpidrro_el0
++	mrs	x28, sp_el0
+ 	ldr_this_cpu	dst=x0, sym=__entry_task, tmp=x1
+-	msr	tpidrro_el0, x0
++	msr	sp_el0, x0
+ 
+ 	/* If we interrupted the kernel point to the previous stack/frame. */
+ 	and     x0, x3, #0xc
+@@ -1049,7 +1049,7 @@ SYM_CODE_START(__sdei_asm_handler)
+ 	mov	x1, x19
+ 	bl	__sdei_handler
+ 
+-	msr	tpidrro_el0, x28
++	msr	sp_el0, x28
+ 	/* restore regs >x17 that we clobbered */
+ 	mov	x4, x19         // keep x4 for __sdei_asm_exit_trampoline
+ 	ldp	x28, x29, [x4, #SDEI_EVENT_INTREGS + 16 * 14]
+diff --git a/k618/ws/common/arch/arm64/kernel/head.S b/k618/ws/common/arch/arm64/kernel/head.S
+index 27a19e1a0..87a822e5c 100644
+--- a/k618/ws/common/arch/arm64/kernel/head.S
++++ b/k618/ws/common/arch/arm64/kernel/head.S
+@@ -193,7 +193,7 @@ SYM_CODE_END(preserve_boot_args)
+ 	 * for consistency with user tasks and kthreads.
+ 	 */
+ 	.macro	init_cpu_task tsk, tmp1, tmp2
+-	msr	tpidrro_el0, \tsk
++	msr	sp_el0, \tsk
+ 
+ 	ldr	\tmp1, [\tsk, #TSK_STACK]
+ 	add	sp, \tmp1, #THREAD_SIZE
+@@ -210,9 +210,6 @@ SYM_CODE_END(preserve_boot_args)
+ 	ldr	w\tmp2, [\tsk, #TSK_TI_CPU]
+ 	ldr	\tmp1, [\tmp1, \tmp2, lsl #3]
+ 	set_this_cpu_offset \tmp1
+-
+-	adr_this_cpu	\tmp1, overflow_stack + OVERFLOW_STACK_SIZE, \tmp2
+-	msr	sp_el0, \tmp1
+ 	.endm
+ 
+ /*
+diff --git a/k618/ws/common/arch/arm64/kernel/process.c b/k618/ws/common/arch/arm64/kernel/process.c
+index 275da0664..d9a18b70c 100644
+--- a/k618/ws/common/arch/arm64/kernel/process.c
++++ b/k618/ws/common/arch/arm64/kernel/process.c
+@@ -258,8 +258,17 @@ static void tls_thread_flush(void)
+ 	if (system_supports_tpidr2())
+ 		write_sysreg_s(0, SYS_TPIDR2_EL0);
+ 
+-	if (is_compat_task())
++	if (is_compat_task()) {
+ 		current->thread.uw.tp_value = 0;
++
++		/*
++		 * We need to ensure ordering between the shadow state and the
++		 * hardware state, so that we don't corrupt the hardware state
++		 * with a stale shadow state during context switch.
++		 */
++		barrier();
++		write_sysreg(0, tpidrro_el0);
++	}
+ }
+ 
+ static void flush_tagged_addr_state(void)
+@@ -524,6 +533,11 @@ static void tls_thread_switch(struct task_struct *next)
+ {
+ 	tls_preserve_current_state();
+ 
++	if (is_compat_thread(task_thread_info(next)))
++		write_sysreg(next->thread.uw.tp_value, tpidrro_el0);
++	else
++		write_sysreg(0, tpidrro_el0);
++
+ 	write_sysreg(*task_user_tls(next), tpidr_el0);
+ 	if (system_supports_tpidr2())
+ 		write_sysreg_s(next->thread.tpidr2_el0, SYS_TPIDR2_EL0);
+@@ -553,9 +567,8 @@ static void ssbs_thread_switch(struct task_struct *next)
+ }
+ 
+ /*
+- * We store our current task in tpidrro_el0, which is clobbered when returning
+- * to userspace. Keep a shadow copy so that we can restore this upon entry from
+- * userspace.
++ * We store our current task in sp_el0, which is clobbered by userspace. Keep a
++ * shadow copy so that we can restore this upon entry from userspace.
+  *
+  * This is *only* for exception entry from EL0, and is not valid until we
+  * __switch_to() a user task.
+diff --git a/k618/ws/common/arch/arm64/kernel/smp.c b/k618/ws/common/arch/arm64/kernel/smp.c
+index 8bb3adefc..8688d01de 100644
+--- a/k618/ws/common/arch/arm64/kernel/smp.c
++++ b/k618/ws/common/arch/arm64/kernel/smp.c
+@@ -49,7 +49,6 @@
+ #include <asm/processor.h>
+ #include <asm/smp_plat.h>
+ #include <asm/sections.h>
+-#include <asm/stacktrace.h>
+ #include <asm/tlbflush.h>
+ #include <asm/ptrace.h>
+ #include <asm/virt.h>
+@@ -451,19 +450,6 @@ void __init smp_cpus_done(unsigned int max_cpus)
+ 	mark_linear_text_alias_ro();
+ }
+ 
+-static void __init set_boot_cpu_offset(void)
+-{
+-	u64 ovf_sp = (u64)raw_cpu_ptr(overflow_stack) + OVERFLOW_STACK_SIZE;
+-
+-	asm volatile(
+-	"	msr	tpidr_el1, %1\n"
+-	"	add	%0, %0, %1\n"
+-	"	msr	sp_el0, %0" /* Update the overflow stack pointer */
+-	: "+r" (ovf_sp)
+-	: "r" (per_cpu_offset(0))
+-	: "memory");
+-}
+-
+ void __init smp_prepare_boot_cpu(void)
+ {
+ 	/*
+@@ -471,7 +457,7 @@ void __init smp_prepare_boot_cpu(void)
+ 	 * setup_per_cpu_areas(), and CPU0's boot time per-cpu area will be
+ 	 * freed shortly, so we must move over to the runtime per-cpu area.
+ 	 */
+-	set_boot_cpu_offset();
++	set_my_cpu_offset(per_cpu_offset(smp_processor_id()));
+ 
+ 	cpuinfo_store_boot_cpu();
+ 	setup_boot_cpu_features();
+diff --git a/k618/ws/common/arch/arm64/kernel/sys_compat.c b/k618/ws/common/arch/arm64/kernel/sys_compat.c
+index 563f9aaa5..03fde2677 100644
+--- a/k618/ws/common/arch/arm64/kernel/sys_compat.c
++++ b/k618/ws/common/arch/arm64/kernel/sys_compat.c
+@@ -89,6 +89,13 @@ long compat_arm_syscall(struct pt_regs *regs, int scno)
+ 
+ 	case __ARM_NR_compat_set_tls:
+ 		current->thread.uw.tp_value = regs->regs[0];
++
++		/*
++		 * Protect against register corruption from context switch.
++		 * See comment in tls_thread_flush.
++		 */
++		barrier();
++		write_sysreg(regs->regs[0], tpidrro_el0);
+ 		return 0;
+ 
+ 	default:
+diff --git a/k618/ws/common/arch/arm64/kvm/hyp/entry.S b/k618/ws/common/arch/arm64/kvm/hyp/entry.S
+index 9f6eda941..9f4e8d68a 100644
+--- a/k618/ws/common/arch/arm64/kvm/hyp/entry.S
++++ b/k618/ws/common/arch/arm64/kvm/hyp/entry.S
+@@ -31,9 +31,8 @@ SYM_FUNC_START(__guest_enter)
+ 	// Store the hyp regs
+ 	save_callee_saved_regs x1
+ 
+-	// Save hyp's sp_el0 and tpidrro_el0
++	// Save hyp's sp_el0
+ 	save_sp_el0	x1, x2
+-	save_tpidrro_el0 x1, x2
+ 
+ 	// Now the hyp state is stored if we have a pending RAS SError it must
+ 	// affect the host or hyp. If any asynchronous exception is pending we
+@@ -68,9 +67,8 @@ alternative_else_nop_endif
+ 	// when this feature is enabled for kernel code.
+ 	ptrauth_switch_to_guest x29, x0, x1, x2
+ 
+-	// Restore the guest's sp_el0 and tpidrro_el0
++	// Restore the guest's sp_el0
+ 	restore_sp_el0 x29, x0
+-	restore_tpidrro_el0 x29, x0
+ 
+ 	// Restore guest regs x0-x17
+ 	ldp	x0, x1,   [x29, #CPU_XREG_OFFSET(0)]
+@@ -149,9 +147,8 @@ SYM_INNER_LABEL(__guest_exit, SYM_L_GLOBAL)
+ 	// Store the guest regs x18-x29, lr
+ 	save_callee_saved_regs x1
+ 
+-	// Store the guest's sp_el0 and tpidrro_el0
++	// Store the guest's sp_el0
+ 	save_sp_el0	x1, x2
+-	save_tpidrro_el0 x1, x2
+ 
+ 	adr_this_cpu x2, kvm_hyp_ctxt, x3
+ 
+@@ -165,9 +162,8 @@ SYM_INNER_LABEL(__guest_exit, SYM_L_GLOBAL)
+ 	// mte_switch_to_hyp(g_ctxt, h_ctxt, reg1)
+ 	mte_switch_to_hyp x1, x2, x3
+ 
+-	// Restore hyp's sp_el0 and tpidrro_el0
++	// Restore hyp's sp_el0
+ 	restore_sp_el0 x2, x3
+-	restore_tpidrro_el0 x2, x3
+ 
+ 	// Now restore the hyp regs
+ 	restore_callee_saved_regs x2
+diff --git a/k618/ws/common/arch/arm64/kvm/hyp/include/hyp/sysreg-sr.h b/k618/ws/common/arch/arm64/kvm/hyp/include/hyp/sysreg-sr.h
+index e004da239..a17cbe758 100644
+--- a/k618/ws/common/arch/arm64/kvm/hyp/include/hyp/sysreg-sr.h
++++ b/k618/ws/common/arch/arm64/kvm/hyp/include/hyp/sysreg-sr.h
+@@ -66,6 +66,7 @@ static inline void __sysreg_save_common_state(struct kvm_cpu_context *ctxt)
+ static inline void __sysreg_save_user_state(struct kvm_cpu_context *ctxt)
+ {
+ 	ctxt_sys_reg(ctxt, TPIDR_EL0)	= read_sysreg(tpidr_el0);
++	ctxt_sys_reg(ctxt, TPIDRRO_EL0)	= read_sysreg(tpidrro_el0);
+ }
+ 
+ static inline bool ctxt_has_mte(struct kvm_cpu_context *ctxt)
+@@ -204,6 +205,7 @@ static inline void __sysreg_restore_common_state(struct kvm_cpu_context *ctxt)
+ static inline void __sysreg_restore_user_state(struct kvm_cpu_context *ctxt)
+ {
+ 	write_sysreg(ctxt_sys_reg(ctxt, TPIDR_EL0),	tpidr_el0);
++	write_sysreg(ctxt_sys_reg(ctxt, TPIDRRO_EL0),	tpidrro_el0);
+ }
+ 
+ static inline void __sysreg_restore_el1_state(struct kvm_cpu_context *ctxt,
+diff --git a/k618/ws/common/arch/arm64/mm/proc.S b/k618/ws/common/arch/arm64/mm/proc.S
+index 113b7f6cf..5e7bc1a8d 100644
+--- a/k618/ws/common/arch/arm64/mm/proc.S
++++ b/k618/ws/common/arch/arm64/mm/proc.S
+@@ -123,10 +123,6 @@ SYM_FUNC_START(cpu_do_resume)
+ 	ldp	x9, x10, [x0, #48]
+ 	ldp	x11, x12, [x0, #64]
+ 	ldp	x13, x14, [x0, #80]
+-
+-	/* Move 'current' somewhere safe */
+-	mov	x15, x3
+-
+ 	/*
+ 	 * Restore x18, as it may be used as a platform register, and clear
+ 	 * the buffer to minimize the risk of exposure when used for shadow
+@@ -171,7 +167,7 @@ alternative_if ARM64_HAS_RAS_EXTN
+ 	msr_s	SYS_DISR_EL1, xzr
+ alternative_else_nop_endif
+ 
+-	ptrauth_keys_install_kernel_nosync x15, x1, x2, x3
++	ptrauth_keys_install_kernel_nosync x14, x1, x2, x3
+ 	isb
+ 	ret
+ SYM_FUNC_END(cpu_do_resume)
+diff --git a/k618/ws/common/arch/arm64/net/bpf_jit_comp.c b/k618/ws/common/arch/arm64/net/bpf_jit_comp.c
+index da9bb16bf..c563bae8f 100644
+--- a/k618/ws/common/arch/arm64/net/bpf_jit_comp.c
++++ b/k618/ws/common/arch/arm64/net/bpf_jit_comp.c
+@@ -1579,7 +1579,7 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx,
+ 		if (insn->src_reg == 0 && insn->imm == BPF_FUNC_get_smp_processor_id) {
+ 			cpu_offset = offsetof(struct thread_info, cpu);
+ 
+-			emit(A64_MRS_TPIDRRO_EL0(tmp), ctx);
++			emit(A64_MRS_SP_EL0(tmp), ctx);
+ 			if (is_lsi_offset(cpu_offset, 2)) {
+ 				emit(A64_LDR32I(r0, tmp, cpu_offset), ctx);
+ 			} else {
+@@ -1592,7 +1592,7 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx,
+ 		/* Implement helper call to bpf_get_current_task/_btf() inline */
+ 		if (insn->src_reg == 0 && (insn->imm == BPF_FUNC_get_current_task ||
+ 					   insn->imm == BPF_FUNC_get_current_task_btf)) {
+-			emit(A64_MRS_TPIDRRO_EL0(r0), ctx);
++			emit(A64_MRS_SP_EL0(r0), ctx);
+ 			break;
+ 		}
+ 
+diff --git a/k618/ws/common/include/linux/mm_types.h b/k618/ws/common/include/linux/mm_types.h
+index df6ae91f5..3364f8e36 100644
+--- a/k618/ws/common/include/linux/mm_types.h
++++ b/k618/ws/common/include/linux/mm_types.h
+@@ -1263,16 +1263,13 @@ struct mm_struct {
+ 
+ 		struct task_dma_buf_info *dmabuf_info;
+ 
+-		ANDROID_KABI_RESERVE(1);
+-
+ #ifdef CONFIG_PTSHARE
+-		ANDROID_BACKPORT_USE(1, struct ptshare_desc __rcu *ptshare_desc);
+-		ANDROID_BACKPORT_USE(2, refcount_t ptshare_vmas);
++		ANDROID_KABI_USE(1, struct ptshare_desc __rcu *ptshare_desc);
++		ANDROID_BACKPORT_USE(1, refcount_t ptshare_vmas);
+ #else
++		ANDROID_KABI_RESERVE(1);
+ 		ANDROID_BACKPORT_RESERVE(1);
+-		ANDROID_BACKPORT_RESERVE(2);
+ #endif
+-		ANDROID_BACKPORT_RESERVE(3);
+ 		ANDROID_VENDOR_DATA(1);
+ 	} __randomize_layout;
+ 
+diff --git a/k618/ws/common/include/linux/sched.h b/k618/ws/common/include/linux/sched.h
+index b30b99181..cd4d462ad 100644
+--- a/k618/ws/common/include/linux/sched.h
++++ b/k618/ws/common/include/linux/sched.h
+@@ -593,10 +593,15 @@ struct sched_entity {
+ 	u64				sum_exec_runtime;
+ 	u64				prev_sum_exec_runtime;
+ 	u64				vruntime;
+-	/* Approximated virtual lag: */
+-	s64				vlag;
+-	/* 'Protected' deadline, to give out minimum quantums: */
+-	u64				vprot;
++	union {
++		/*
++		 * When !@on_rq this field is vlag.
++		 * When cfs_rq->curr == se (which implies @on_rq)
++		 * this field is vprot. See protect_slice().
++		 */
++		s64                     vlag;
++		u64                     vprot;
++	};
+ 	u64				slice;
+ 
+ 	u64				nr_migrations;
+@@ -1037,9 +1042,6 @@ struct task_struct {
+ 	unsigned			sched_rt_mutex:1;
+ #endif
+ 
+-	/* Save user-dumpable when mm goes away */
+-	unsigned			user_dumpable:1;
+-
+ 	/* Bit to tell TOMOYO we're in execve(): */
+ 	unsigned			in_execve:1;
+ 	unsigned			in_iowait:1;
+@@ -1287,6 +1289,7 @@ struct task_struct {
+ 	struct blocked_on_lock		blocked_on;	/* lock we're blocked on */
+ 	raw_spinlock_t			blocked_lock;
+ #ifdef CONFIG_SCHED_PROXY_EXEC
++	struct list_head		migration_node;
+ 	struct list_head		blocked_head;  /* tasks blocked on this task */
+ 	struct list_head		blocked_node;  /* our entry on someone elses blocked_head */
+ 	/* Node for list of tasks to process blocked_head list for blocked entitiy activations */
+@@ -1665,10 +1668,6 @@ struct task_struct {
+ 	unsigned long			prev_lowest_stack;
+ #endif
+ 
+-#ifdef CONFIG_RANDOMIZE_KSTACK_OFFSET
+-	u32				kstack_offset;
+-#endif
+-
+ #ifdef CONFIG_X86_MCE
+ 	void __user			*mce_vaddr;
+ 	__u64				mce_kflags;
+@@ -1698,10 +1697,22 @@ struct task_struct {
+ 	 */
+ 	struct callback_head		l1d_flush_kill;
+ #endif
+-	ANDROID_KABI_RESERVE(1);
++	ANDROID_KABI_USE(1, struct {
++		/* Save user-dumpable when mm goes away */
++		unsigned	user_dumpable:1;
++		});
++
++#ifdef CONFIG_RANDOMIZE_KSTACK_OFFSET
++	ANDROID_KABI_USE(2, u32 kstack_offset);
++#else
+ 	ANDROID_KABI_RESERVE(2);
++#endif
+ 	ANDROID_KABI_RESERVE(3);
+ 	ANDROID_KABI_RESERVE(4);
++	ANDROID_KABI_RESERVE(5);
++	ANDROID_KABI_RESERVE(6);
++	ANDROID_KABI_RESERVE(7);
++	ANDROID_KABI_RESERVE(8);
+ 
+ #ifdef CONFIG_RV
+ 	/*
+diff --git a/k618/ws/common/kernel/sched/fair.c b/k618/ws/common/kernel/sched/fair.c
+index 4a2bc0d40..2c7d2425b 100644
+--- a/k618/ws/common/kernel/sched/fair.c
++++ b/k618/ws/common/kernel/sched/fair.c
+@@ -4005,7 +4005,8 @@ rescale_entity(struct sched_entity *se, unsigned long weight, bool rel_vprot)
+ 	 *	   = V  - vl * w / w'
+ 	 *	   = V  - vl'
+ 	 */
+-	se->vlag = div64_long(se->vlag * old_weight, weight);
++	if (!se->on_rq)
++		se->vlag = div64_long(se->vlag * old_weight, weight);
+ 
+ 	/*
+ 	 * DEADLINE
+@@ -4032,12 +4033,15 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
+ 	bool curr = cfs_rq->curr == se;
+ 	bool rel_vprot = false;
+ 	u64 avruntime = 0;
++	s64 vlag = 0;
++	unsigned long old_weight;
+ 
+ 	if (se->on_rq) {
+ 		/* commit outstanding execution time */
+ 		update_curr(cfs_rq);
+ 		avruntime = avg_vruntime(cfs_rq);
+-		se->vlag = entity_lag(cfs_rq, se, avruntime);
++		vlag = entity_lag(cfs_rq, se, avruntime);
++
+ 		se->deadline -= avruntime;
+ 		se->rel_deadline = 1;
+ 		if (curr && protect_slice(se)) {
+@@ -4054,6 +4058,7 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
+ 
+ 	trace_android_vh_reweight_entity(se, &weight);
+ 
++	old_weight = se->load.weight;
+ 	rescale_entity(se, weight, rel_vprot);
+ 
+ 	update_load_set(&se->load, weight);
+@@ -4069,7 +4074,9 @@ static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
+ 			se->vprot += avruntime;
+ 		se->deadline += avruntime;
+ 		se->rel_deadline = 0;
+-		se->vruntime = avruntime - se->vlag;
++		/* scale local vlag here because rescale_entity() didn't */
++		vlag = div64_long(vlag * old_weight, weight);
++		se->vruntime = avruntime - vlag;
+ 
+ 		update_load_add(&cfs_rq->load, se->load.weight);
+ 		if (!curr)

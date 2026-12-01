@@ -65,6 +65,14 @@ def validated_files():
     for name,item in pystore['files'].items():
         assert name in expected and expected[name]['after']==item['before'], name
         expected[name]=item
+    ksu_restore_path=project/'provenance/restore-ksu-kmi32-sp-el0.json'
+    assert hashlib.sha256(ksu_restore_path.read_bytes()).hexdigest()=='3153e22443db50b2eceaf81ec146e20af8c93f5fbff4d3396b8f846314340da0'
+    ksu_restore=json.loads(ksu_restore_path.read_text())
+    assert hashlib.sha256((project/ksu_restore['patch']).read_bytes()).hexdigest()==ksu_restore['patch_sha256']
+    for name,item in ksu_restore['files'].items():
+        if name in expected:
+            assert expected[name]['after']==item['before'], name
+        expected[name]=item
     for name,item in expected.items():
         path=root/name
         got=hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
