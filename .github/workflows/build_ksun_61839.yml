@@ -1,0 +1,144 @@
+name: Build sheng 6.18.39 Kernel + Modules (KSU-Next LKM Ready)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Free runner disk space & set up swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h / /mnt
+          if mountpoint -q /mnt && [ "$(findmnt -n -o FSTYPE -T /mnt)" = "ext4" ]; then
+            WORK_BASE=/mnt/sheng-ci
+          else
+            WORK_BASE=/tmp/sheng-ci
+          fi
+          sudo mkdir -p "$WORK_BASE"
+          sudo chown -R "$USER:$USER" "$WORK_BASE"
+          echo "WORK_BASE=$WORK_BASE" >> "$GITHUB_ENV"
+          echo "BUILD_ROOT=$WORK_BASE/build" >> "$GITHUB_ENV"
+          echo "PREBUILTS=$WORK_BASE/prebuilts" >> "$GITHUB_ENV"
+          echo "ELFUTILS=$WORK_BASE/elfutils-0.193" >> "$GITHUB_ENV"
+          if [ "$(df -BG --output=avail "$WORK_BASE" | tail -1 | tr -dc '0-9')" -gt 45 ]; then
+            sudo fallocate -l 16G "$WORK_BASE/swapfile"
+            sudo chmod 600 "$WORK_BASE/swapfile"
+            sudo mkswap "$WORK_BASE/swapfile"
+            sudo swapon "$WORK_BASE/swapfile"
+          fi
+          free -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            make gcc g++ git rsync jq flex bison bc cpio kmod \
+            libssl-dev libelf-dev zlib1g-dev zstd libzstd-dev \
+            libbz2-dev liblzma-dev m4 gawk gettext pkg-config \
+            curl tar bzip2 xz-utils erofs-utils
+          echo "PYTHON=$(command -v python3.11)" >> "$GITHUB_ENV"
+
+      - name: Build elfutils 0.193 with zstd
+        run: |
+          mkdir -p /tmp/elfutils-src "$ELFUTILS"
+          curl -fSL --retry 5 --retry-delay 5 \
+            https://sourceware.org/elfutils/ftp/0.193/elfutils-0.193.tar.bz2 \
+            | tar -xjf - -C /tmp/elfutils-src --strip-components=1
+          cd /tmp/elfutils-src
+          ./configure --prefix="$ELFUTILS" --disable-debuginfod --disable-libdebuginfod --with-zstd
+          make -j4
+          make install
+          rm -rf /tmp/elfutils-src
+          test -f "$ELFUTILS/include/elfutils/libdw.h"
+
+      - name: Download pinned AOSP prebuilt toolchains
+        run: |
+          set -euo pipefail
+          fetch_archive() {
+            local url="$1"
+            local dest="$2"
+            mkdir -p "$dest"
+            echo "Fetching $url -> $dest"
+            curl -fSL --retry 5 --retry-delay 5 "$url" | tar -xzf - -C "$dest"
+          }
+          fetch_archive \
+            "https://android.googlesource.com/kernel/prebuilts/build-tools/+archive/78af2daf5d9d36fc6e1ddb28ee0d7b6516709eb4/linux_musl-x86.tar.gz" \
+            "$PREBUILTS/kernel-build-tools/linux_musl-x86"
+          fetch_archive \
+            "https://android.googlesource.com/platform/prebuilts/build-tools/+archive/e25d4821f50af3f6e0b87d7751dfd27037445fe5/linux-x86.tar.gz" \
+            "$PREBUILTS/build-tools/linux-x86"
+          fetch_archive \
+            "https://android.googlesource.com/platform/prebuilts/clang-tools/+archive/4155cb466dcd9b53c6f873829c53aa6f905449dd/linux-x86.tar.gz" \
+            "$PREBUILTS/clang-tools/linux-x86"
+          fetch_archive \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/4a7d0a5e443c27d8f68fbd46abfab464e1355a69/clang-r584948c.tar.gz" \
+            "$PREBUILTS/clang/host/linux-x86/clang-r584948c"
+          fetch_archive \
+            "https://android.googlesource.com/platform/prebuilts/rust-toolchain/linux-x86/+archive/a04f70c5179f23eff11c58cb480acee4afb1334b/1.91.1.p3.tar.gz" \
+            "$PREBUILTS/rust-toolchain/linux-x86/1.91.1.p3"
+
+          test -x "$PREBUILTS/clang/host/linux-x86/clang-r584948c/bin/clang"
+          test -x "$PREBUILTS/rust-toolchain/linux-x86/1.91.1.p3/bin/rustc"
+          test -x "$PREBUILTS/kernel-build-tools/linux_musl-x86/bin/pahole"
+          df -h "$WORK_BASE"
+
+      - name: Build kernel Image, all modules, and verify
+        env:
+          K618_LIMITS_VERIFIED: "1"
+          SHENG_BUILD_MODE: "release"
+          JOBS: "4"
+        run: |
+          bash build.sh
+
+      - name: Package kernel Image and verified modules
+        run: |
+          OUT_STAGE="$WORK_BASE/package"
+          mkdir -p "$OUT_STAGE/modules" "$OUT_STAGE/tools"
+          cp "$BUILD_ROOT/k618/out-gki/kernel-Image" "$OUT_STAGE/"
+          cp "$BUILD_ROOT/k618/out-gki/kernel.config" "$OUT_STAGE/"
+          cp "$BUILD_ROOT/k618/out-gki/Module.symvers" "$OUT_STAGE/"
+          cp "$BUILD_ROOT/k618/out-gki/modules.builtin" "$OUT_STAGE/" 2>/dev/null || true
+          cp "$BUILD_ROOT/k618/out-gki/modules.order" "$OUT_STAGE/" 2>/dev/null || true
+          cp -r tools/mkbootimg tools/avbtool.py tools/pack-boot.sh "$OUT_STAGE/tools/"
+
+          if [ -d "$BUILD_ROOT/qualified" ]; then
+            find "$BUILD_ROOT/qualified" -name "*.ko" -exec cp -n {} "$OUT_STAGE/modules/" \;
+            find "$BUILD_ROOT/qualified" -maxdepth 2 -type f -name "*.json" -exec cp {} "$OUT_STAGE/" \;
+          fi
+          find "$BUILD_ROOT/k618" -name "*.ko" -exec cp -n {} "$OUT_STAGE/modules/" \;
+          ls -1 "$OUT_STAGE/modules" | wc -l | tee "$OUT_STAGE/module_count.txt"
+          du -sh "$OUT_STAGE/modules"
+
+          tar -C "$OUT_STAGE" -I "zstd -T0 -9" -cf "$WORK_BASE/sheng-6.18.39-modules-and-image.tar.zst" .
+          ls -lh "$WORK_BASE/sheng-6.18.39-modules-and-image.tar.zst"
+
+      - name: Upload compiled kernel & modules artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-6.18.39-kernel-and-modules
+          path: ${{ env.WORK_BASE }}/sheng-6.18.39-modules-and-image.tar.zst
+          retention-days: 14
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-6.18.39-failure-logs
+          path: |
+            logs/
+            ${{ env.BUILD_ROOT }}/k618/out-gki/*.log
+          if-no-files-found: ignore
