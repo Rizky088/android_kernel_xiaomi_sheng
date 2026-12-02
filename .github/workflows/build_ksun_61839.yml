@@ -82,6 +82,10 @@ jobs:
             "https://android.googlesource.com/platform/prebuilts/build-tools/+archive/e25d4821f50af3f6e0b87d7751dfd27037445fe5/linux-x86.tar.gz" \
             "$PREBUILTS/build-tools/linux-x86"
           fetch_archive \
+            "https://android.googlesource.com/platform/prebuilts/build-tools/+archive/e25d4821f50af3f6e0b87d7751dfd27037445fe5/common.tar.gz" \
+            "$PREBUILTS/build-tools/common"
+          test -f "$PREBUILTS/build-tools/common/bison/m4sugar/m4sugar.m4"
+          fetch_archive \
             "https://android.googlesource.com/platform/prebuilts/clang-tools/+archive/4155cb466dcd9b53c6f873829c53aa6f905449dd/linux-x86.tar.gz" \
             "$PREBUILTS/clang-tools/linux-x86"
           fetch_archive \
